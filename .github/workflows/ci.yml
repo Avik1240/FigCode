@@ -1,0 +1,173 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_PREFIX: ${{ github.repository_owner }}/figma2code
+
+jobs:
+  # ── Lint & Type-check ────────────────────────────────────────────────────────
+  lint:
+    name: Lint & Type-check
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        workspace: [frontend, backend]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: figma2code/${{ matrix.workspace }}/package-lock.json
+
+      - name: Install dependencies
+        working-directory: figma2code/${{ matrix.workspace }}
+        run: npm ci
+
+      - name: Generate Prisma client (backend only)
+        if: matrix.workspace == 'backend'
+        working-directory: figma2code/backend
+        run: npx prisma generate
+
+      - name: Lint
+        working-directory: figma2code/${{ matrix.workspace }}
+        run: npm run lint --if-present
+
+      - name: Type-check
+        working-directory: figma2code/${{ matrix.workspace }}
+        run: npm run type-check --if-present || npx tsc --noEmit
+
+  # ── Tests ───────────────────────────────────────────────────────────────────
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    needs: lint
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB:       figma2code_test
+          POSTGRES_USER:     figma2code
+          POSTGRES_PASSWORD: figma2code
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: figma2code/backend/package-lock.json
+
+      - name: Install & generate
+        working-directory: figma2code/backend
+        run: |
+          npm ci
+          npx prisma generate
+          npx prisma migrate deploy
+        env:
+          DATABASE_URL: postgresql://figma2code:figma2code@localhost:5432/figma2code_test
+
+      - name: Run tests
+        working-directory: figma2code/backend
+        run: npm test --if-present
+        env:
+          DATABASE_URL: postgresql://figma2code:figma2code@localhost:5432/figma2code_test
+          REDIS_HOST:   localhost
+          REDIS_PORT:   6379
+          JWT_SECRET:   test-secret
+
+  # ── Build Docker images ──────────────────────────────────────────────────────
+  build:
+    name: Build & Push Docker Images
+    runs-on: ubuntu-latest
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to container registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build & push backend
+        uses: docker/build-push-action@v5
+        with:
+          context:   figma2code/backend
+          target:    runner
+          push:      true
+          tags:      ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-backend:latest,${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-backend:${{ github.sha }}
+          cache-from: type=gha
+          cache-to:  type=gha,mode=max
+
+      - name: Build & push frontend
+        uses: docker/build-push-action@v5
+        with:
+          context:   figma2code/frontend
+          target:    runner
+          push:      true
+          tags:      ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-frontend:latest,${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-frontend:${{ github.sha }}
+          cache-from: type=gha
+          cache-to:  type=gha,mode=max
+
+  # ── Deploy to Kubernetes ─────────────────────────────────────────────────────
+  deploy:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: build
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@v3
+
+      - name: Configure kubeconfig
+        run: |
+          mkdir -p ~/.kube
+          echo "${{ secrets.KUBE_CONFIG }}" | base64 -d > ~/.kube/config
+
+      - name: Update image tags
+        run: |
+          kubectl set image deployment/figma2code-backend \
+            backend=${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-backend:${{ github.sha }}
+          kubectl set image deployment/figma2code-frontend \
+            frontend=${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-frontend:${{ github.sha }}
+
+      - name: Run DB migrations
+        run: |
+          kubectl exec deployment/figma2code-backend -- \
+            npx prisma migrate deploy
+
+      - name: Wait for rollout
+        run: |
+          kubectl rollout status deployment/figma2code-backend  --timeout=300s
+          kubectl rollout status deployment/figma2code-frontend --timeout=300s
